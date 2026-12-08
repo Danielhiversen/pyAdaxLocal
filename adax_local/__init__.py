@@ -5,7 +5,7 @@ import logging
 import operator
 import secrets
 import time
-import urllib
+import urllib.parse
 
 import async_timeout
 
@@ -20,11 +20,12 @@ _LOGGER = logging.getLogger(__name__)
 
 try:
     import bleak
-    from bleak_retry_connector import (BleakClientWithServiceCache,
-                                       establish_connection)
+    from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 except FileNotFoundError:
     _LOGGER.error("Import bleak failed", exc_info=True)
     bleak = None
+    BleakClientWithServiceCache = None
+    establish_connection = None
 
 
 class Adax:
@@ -95,6 +96,8 @@ class AdaxConfig:
         self._access_token = secrets.token_hex(10)
         self._device_ip = None
         self._mac_id = None
+        self._invalid_wifi = False
+        self._done_event = None
 
     @property
     def device_ip(self):
@@ -120,9 +123,13 @@ class AdaxConfig:
         _LOGGER.debug("notification_handler %s", byte_list)
         if status == BLE_COMMAND_STATUS_INVALID_WIFI:
             _LOGGER.debug("Invalid WiFi credentials")
+            self._invalid_wifi = True
+            if self._done_event is not None:
+                self._done_event.set()
+                return
             raise InvalidWifiCred
 
-        if status == BLE_COMMAND_STATUS_OK and byte_list and len(byte_list) >= 5:
+        if status == BLE_COMMAND_STATUS_OK and len(byte_list) >= 5:
             self._device_ip = "%d.%d.%d.%d" % (
                 byte_list[1],
                 byte_list[2],
@@ -130,52 +137,77 @@ class AdaxConfig:
                 byte_list[4],
             )
             _LOGGER.debug("Heater Registered, use with IP %s", self._device_ip)
+            if self._done_event is not None:
+                self._done_event.set()
 
         _LOGGER.debug("Status %s", byte_list)
 
-    async def configure_device(self):
-        if bleak is None:
-            _LOGGER.error("Bleak library not loaded")
-            return
+    async def configure_device(self, ble_device=None, mac_id=None):
+        """Configure a heater over BLE.
 
-        _LOGGER.debug(
-            "Press and hold OK button on the heater until the blue led starts blinking"
-        )
-        device, self._mac_id = await scan_for_available_ble_device()
+        If ble_device is provided (e.g. from Home Assistant's bluetooth stack /
+        ESPHome proxy), connect directly without running BleakScanner.discover().
+        """
+        if establish_connection is None or (ble_device is None and bleak is None):
+            _LOGGER.error("Bleak library not loaded")
+            return False
+
+        self._device_ip = None
+        self._invalid_wifi = False
+        self._done_event = asyncio.Event()
+
+        if ble_device is not None:
+            device = ble_device
+            if mac_id is not None:
+                self._mac_id = mac_id
+        else:
+            _LOGGER.debug(
+                "Press and hold OK button on the heater until the blue led starts blinking"
+            )
+            device, self._mac_id = await scan_for_available_ble_device()
+
         _LOGGER.debug("device: %s", device)
         if not device:
             return False
+
         client = await establish_connection(
             BleakClientWithServiceCache,
             device,
             device.name or "Unknown",
             max_attempts=3,
         )
-        _LOGGER.debug("start_notify")
-        await client.start_notify(
-            UUID_ADAX_BLE_SERVICE_CHARACTERISTIC_COMMAND,
-            self.notification_handler,
-        )
-        ssid_encoded = urllib.parse.quote(self.wifi_ssid)
-        psk_encoded = urllib.parse.quote(self.wifi_psk)
-        access_token_encoded = urllib.parse.quote(self._access_token)
-        byte_list = list(
-            bytearray(
-                "command=join&ssid="
-                + ssid_encoded
-                + "&psk="
-                + psk_encoded
-                + "&token="
-                + access_token_encoded,
-                "ascii",
+        try:
+            _LOGGER.debug("start_notify")
+            await client.start_notify(
+                UUID_ADAX_BLE_SERVICE_CHARACTERISTIC_COMMAND,
+                self.notification_handler,
             )
-        )
-        _LOGGER.debug("write_command")
-        await write_command(byte_list, client)
-        k = 0
-        while k < 20 and client.is_connected and self._device_ip is None:
-            await asyncio.sleep(1)
-            k += 1
+            ssid_encoded = urllib.parse.quote(self.wifi_ssid)
+            psk_encoded = urllib.parse.quote(self.wifi_psk)
+            access_token_encoded = urllib.parse.quote(self._access_token)
+            byte_list = list(
+                bytearray(
+                    "command=join&ssid="
+                    + ssid_encoded
+                    + "&psk="
+                    + psk_encoded
+                    + "&token="
+                    + access_token_encoded,
+                    "ascii",
+                )
+            )
+            _LOGGER.debug("write_command")
+            await write_command(byte_list, client)
+            try:
+                await asyncio.wait_for(self._done_event.wait(), timeout=20)
+            except asyncio.TimeoutError:
+                _LOGGER.debug("Timed out waiting for heater IP notification")
+        finally:
+            if client.is_connected:
+                await client.disconnect()
+
+        if self._invalid_wifi:
+            raise InvalidWifiCred
         if self._device_ip:
             _LOGGER.debug(
                 "Heater ip is %s and the token is %s",
@@ -186,10 +218,24 @@ class AdaxConfig:
         return False
 
 
+def parse_manufacturer_data(manufacturer_data):
+    """Convert Bleak manufacturer_data dict into a flat byte list."""
+    if not manufacturer_data:
+        return None
+    first_bytes = next(iter(manufacturer_data))
+    if first_bytes is None:
+        return None
+    other_bytes = manufacturer_data[first_bytes]
+    return [
+        first_bytes % 256,
+        operator.floordiv(first_bytes, 256),
+    ] + list(other_bytes)
+
+
 async def scan_for_available_ble_device(retry=1):
     if bleak is None:
         _LOGGER.error("Bleak library not loaded")
-        return
+        return None, None
     discovered = await bleak.BleakScanner.discover(timeout=60, return_adv=True)
     _LOGGER.debug(discovered)
     if not discovered:
@@ -197,6 +243,7 @@ async def scan_for_available_ble_device(retry=1):
             return await scan_for_available_ble_device(retry - 1)
         raise HeaterNotFound
 
+    saw_unavailable = False
     for discovered_item, advertisement_data in discovered.values():
         uuids = advertisement_data.service_uuids
         if uuids is None or UUID_ADAX_BLE_SERVICE not in uuids:
@@ -204,23 +251,18 @@ async def scan_for_available_ble_device(retry=1):
         _LOGGER.info("Found Adax heater %s", discovered_item)
         manufacturer_data = advertisement_data.manufacturer_data
         _LOGGER.debug("manufacturer_data %s", manufacturer_data)
-        if not manufacturer_data:
+        manufacturer_data_list = parse_manufacturer_data(manufacturer_data)
+        if not manufacturer_data_list:
             continue
-        first_bytes = next(iter(manufacturer_data))
-        _LOGGER.debug("first bytes %s", first_bytes)
-        if first_bytes is None:
-            continue
-        other_bytes = manufacturer_data[first_bytes]
-        _LOGGER.debug(other_bytes)
-        manufacturer_data_list = [
-            first_bytes % 256,
-            operator.floordiv(first_bytes, 256),
-        ] + list(other_bytes)
         _LOGGER.debug(manufacturer_data_list)
         if not device_available(manufacturer_data_list):
             _LOGGER.warning("Heater not available.")
-            raise HeaterNotAvailable
+            saw_unavailable = True
+            continue
         return discovered_item, find_mac_id(manufacturer_data_list)
+
+    if saw_unavailable:
+        raise HeaterNotAvailable
     if retry > 0:
         return await scan_for_available_ble_device(retry - 1)
     raise HeaterNotFound
@@ -228,7 +270,7 @@ async def scan_for_available_ble_device(retry=1):
 
 def device_available(manufacturer_data):
     _LOGGER.debug("device_available")
-    if not manufacturer_data and len(manufacturer_data) < 10:
+    if not manufacturer_data or len(manufacturer_data) < 8:
         return False
 
     type_id = manufacturer_data[0]
