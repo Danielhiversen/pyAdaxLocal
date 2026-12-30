@@ -7,8 +7,6 @@ import secrets
 import time
 import urllib
 
-import async_timeout
-
 ADAX_DEVICE_TYPE_HEATER_BLE = {5, 11, 17}
 BLE_COMMAND_STATUS_OK = 0
 BLE_COMMAND_STATUS_INVALID_WIFI = 1
@@ -46,7 +44,7 @@ class Adax:
             "time": int(time.time()),
             "value": int(target_temperature * 100),
         }
-        async with async_timeout.timeout(self._timeout):
+        async with asyncio.timeout(self._timeout):
             async with self.websession.get(
                 self._url, params=payload, headers=self._headers
             ) as response:
@@ -64,7 +62,7 @@ class Adax:
         payload = {"command": "stat", "time": int(time.time())}
         data = {"target_temperature": None, "current_temperature": None}
         try:
-            async with async_timeout.timeout(self._timeout):
+            async with asyncio.timeout(self._timeout):
                 async with self.websession.get(
                     self._url, params=payload, headers=self._headers
                 ) as response:
